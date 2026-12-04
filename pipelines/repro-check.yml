@@ -1,0 +1,50 @@
+# Case study: "Works on my machine" - prove the build is reproducible with a pinned toolchain.
+# Two independent jobs build the same commit in the SAME pinned image -> checksums must match.
+# A third job uses a DIFFERENT compiler version -> checksums differ (shows why pinning matters).
+trigger: none
+
+variables:
+  PINNED_IMAGE: gcc:13.3.0        # production: gcc@sha256:<digest> or <your-acr>.azurecr.io/brake-toolchain:1.0.0
+  OTHER_IMAGE: gcc:12.4.0
+
+jobs:
+- job: BuildA
+  displayName: Build A (pinned image)
+  pool: { vmImage: ubuntu-latest }
+  container: ${{ variables.PINNED_IMAGE }}
+  steps:
+  - script: make VARIANT=BASIC && sha256sum build/BASIC/brake_ecu build/BASIC/libbrake.a > sums-A.txt && cat sums-A.txt
+  - publish: sums-A.txt
+    artifact: sums-A
+
+- job: BuildB
+  displayName: Build B (pinned image, different agent)
+  pool: { vmImage: ubuntu-latest }
+  container: ${{ variables.PINNED_IMAGE }}
+  steps:
+  - script: make VARIANT=BASIC && sha256sum build/BASIC/brake_ecu build/BASIC/libbrake.a > sums-B.txt && cat sums-B.txt
+  - publish: sums-B.txt
+    artifact: sums-B
+
+- job: BuildOther
+  displayName: Build C (different compiler version)
+  pool: { vmImage: ubuntu-latest }
+  container: ${{ variables.OTHER_IMAGE }}
+  steps:
+  - script: gcc --version | head -1 && make VARIANT=BASIC && sha256sum build/BASIC/brake_ecu build/BASIC/libbrake.a > sums-C.txt && cat sums-C.txt
+  - publish: sums-C.txt
+    artifact: sums-C
+
+- job: Compare
+  dependsOn: [ BuildA, BuildB, BuildOther ]
+  pool: { vmImage: ubuntu-latest }
+  steps:
+  - checkout: none
+  - download: current
+  - script: |
+      cd $(Pipeline.Workspace)
+      echo "== A vs B (same pinned image) =="
+      if diff sums-A/sums-A.txt sums-B/sums-B.txt; then echo "REPRODUCIBLE: identical binaries"; else echo "##vso[task.logissue type=error]Builds differ"; exit 1; fi
+      echo "== A vs C (different compiler) =="
+      if diff sums-A/sums-A.txt sums-C/sums-C.txt; then echo "Identical (unexpected)"; else echo "DIFFERENT: compiler version changes the binary"; fi
+    displayName: Compare checksums

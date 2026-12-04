@@ -1,0 +1,191 @@
+# Brake ECU - multi-stage CI
+#   Build (matrix BASIC/PREMIUM + containerized toolchain job)
+#   -> Test (unit tests per variant + coverage)   } run in parallel
+#   -> StaticAnalysis (cppcheck per variant)       }
+#   -> Publish (versioned firmware package + SHA-256 manifest)
+name: $(Date:yyyyMMdd)$(Rev:.r)
+
+trigger:
+  branches:
+    include: [ main, release/* ]
+  paths:
+    exclude: [ docs/*, README.md ]
+
+# PRs into main are triggered by the Build Validation branch policy (Azure Repos ignores "pr:")
+
+variables:
+  TOOLCHAIN_IMAGE: gcc:13.3.0          # pinned compiler for the container job (pin by digest in production)
+
+stages:
+# ---------------------------------------------------------------- 1. BUILD
+- stage: Build
+  displayName: Build
+  jobs:
+  - job: BuildVariant
+    displayName: Build
+    pool:
+      vmImage: ubuntu-latest
+    strategy:
+      matrix:
+        BASIC:
+          VARIANT: BASIC
+        PREMIUM:
+          VARIANT: PREMIUM
+    steps:
+    - checkout: self
+      fetchDepth: 1
+    - script: gcc --version && make --version | head -1
+      displayName: Tool versions (host agent)
+    - script: make VARIANT=$(VARIANT)
+      displayName: Compile firmware ($(VARIANT))
+    - script: ./build/$(VARIANT)/brake_ecu
+      displayName: Smoke-run ECU image ($(VARIANT))
+    - script: sha256sum build/$(VARIANT)/brake_ecu build/$(VARIANT)/libbrake.a | tee build/$(VARIANT)/SHA256SUMS
+      displayName: Record checksums
+    - publish: build/$(VARIANT)
+      artifact: build-$(VARIANT)
+      displayName: Publish build output ($(VARIANT))
+
+  - job: ContainerToolchain
+    displayName: Build in pinned toolchain container
+    pool:
+      vmImage: ubuntu-latest
+    container: ${{ variables.TOOLCHAIN_IMAGE }}
+    steps:
+    - checkout: self
+      fetchDepth: 1
+    - script: gcc --version | head -1
+      displayName: Tool version (container)
+    - script: |
+        set -e
+        for v in BASIC PREMIUM; do
+          make VARIANT=$v
+          make test VARIANT=$v
+        done
+        sha256sum build/*/brake_ecu build/*/libbrake.a | tee container-SHA256SUMS
+      displayName: Build + test both variants in the container
+    - publish: container-SHA256SUMS
+      artifact: container-checksums
+
+# ---------------------------------------------------------------- 2. UNIT TEST + COVERAGE
+- stage: Test
+  displayName: Unit test
+  dependsOn: Build
+  jobs:
+  - job: UnitTests
+    displayName: Unit tests
+    pool:
+      vmImage: ubuntu-latest
+    strategy:
+      matrix:
+        BASIC:
+          VARIANT: BASIC
+        PREMIUM:
+          VARIANT: PREMIUM
+    steps:
+    - checkout: none
+    - download: current
+      artifact: build-$(VARIANT)
+      displayName: Download the binaries built in stage 1
+    - script: |
+        chmod +x $(Pipeline.Workspace)/build-$(VARIANT)/run_tests
+        $(Pipeline.Workspace)/build-$(VARIANT)/run_tests $(Pipeline.Workspace)/test-results-$(VARIANT).xml
+      displayName: Run unit tests ($(VARIANT)) on the same binary
+    - task: PublishTestResults@2
+      condition: succeededOrFailed()
+      inputs:
+        testResultsFormat: JUnit
+        testResultsFiles: $(Pipeline.Workspace)/test-results-$(VARIANT).xml
+        testRunTitle: Unit tests $(VARIANT)
+        failTaskOnFailedTests: true
+      displayName: Publish test results
+
+  - job: Coverage
+    displayName: Code coverage (both variants)
+    pool:
+      vmImage: ubuntu-latest
+    steps:
+    - checkout: self
+      fetchDepth: 1
+    - task: UsePythonVersion@0
+      inputs:
+        versionSpec: '3.12'
+    - script: pip install gcovr
+      displayName: Install gcovr
+    - script: |
+        set -e
+        make coverage VARIANT=BASIC
+        make coverage VARIANT=PREMIUM
+        gcovr --root . build/BASIC-cov build/PREMIUM-cov --filter src/ --exclude src/main.c \
+              --cobertura-pretty --cobertura coverage.xml --print-summary
+      displayName: Run instrumented tests + gcovr
+    - task: PublishCodeCoverageResults@2
+      inputs:
+        summaryFileLocation: coverage.xml
+      displayName: Publish coverage
+
+# ---------------------------------------------------------------- 3. STATIC ANALYSIS (parallel with Test)
+- stage: StaticAnalysis
+  displayName: Static analysis
+  dependsOn: Build
+  jobs:
+  - job: Cppcheck
+    pool:
+      vmImage: ubuntu-latest
+    strategy:
+      matrix:
+        BASIC:
+          VARIANT: BASIC
+        PREMIUM:
+          VARIANT: PREMIUM
+    steps:
+    - checkout: self
+      fetchDepth: 1
+    - script: sudo apt-get update -qq && sudo apt-get install -y -qq cppcheck && cppcheck --version
+      displayName: Install cppcheck
+    - script: |
+        rc=0
+        cppcheck --std=c99 --enable=warning,performance,portability --inline-suppr \
+                 --error-exitcode=1 -Iinclude -DVARIANT_$(VARIANT) src \
+                 --xml 2> cppcheck-$(VARIANT).xml || rc=$?
+        cat cppcheck-$(VARIANT).xml
+        exit $rc
+      displayName: cppcheck ($(VARIANT))
+    - publish: cppcheck-$(VARIANT).xml
+      artifact: cppcheck-$(VARIANT)
+      condition: succeededOrFailed()
+
+# ---------------------------------------------------------------- 4. PUBLISH
+- stage: Publish
+  displayName: Publish firmware
+  dependsOn: [ Test, StaticAnalysis ]
+  condition: and(succeeded(), ne(variables['Build.Reason'], 'PullRequest'))   # PRs validate only
+  jobs:
+  - job: Package
+    pool:
+      vmImage: ubuntu-latest
+    steps:
+    - checkout: none
+    - download: current
+      patterns: 'build-*/**'
+    - script: |
+        set -e
+        OUT=$(Build.ArtifactStagingDirectory)/brake-ecu-$(Build.BuildNumber)
+        mkdir -p $OUT
+        for v in BASIC PREMIUM; do
+          cp $(Pipeline.Workspace)/build-$v/brake_ecu $OUT/brake_ecu_$v
+          cp $(Pipeline.Workspace)/build-$v/libbrake.a $OUT/libbrake_$v.a
+        done
+        cd $OUT
+        sha256sum * > SHA256SUMS
+        cat > MANIFEST.txt <<MAN
+        build:   $(Build.BuildNumber)
+        commit:  $(Build.SourceVersion)
+        branch:  $(Build.SourceBranchName)
+        variants: BASIC PREMIUM
+        MAN
+        ls -l
+      displayName: Package firmware with manifest
+    - publish: $(Build.ArtifactStagingDirectory)/brake-ecu-$(Build.BuildNumber)
+      artifact: firmware
+      displayName: Publish firmware artifact

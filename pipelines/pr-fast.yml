@@ -1,0 +1,49 @@
+# Case scenario: "90-minute ECU build blocks PRs" - optimized PR validation pipeline.
+# Techniques: shallow fetch, path filters, parallel matrix jobs, compiler cache (ccache + Cache@2),
+# incremental build, PR runs only what the gate needs (full build/publish stays in the nightly/CI pipeline).
+trigger: none        # used as the Build Validation pipeline on main
+
+variables:
+  CCACHE_DIR: $(Pipeline.Workspace)/ccache
+  CCACHE_BASEDIR: $(Build.SourcesDirectory)     # makes cache hits independent of the agent's folder
+  CCACHE_COMPILERCHECK: content
+
+jobs:
+- job: Validate
+  displayName: PR build + test
+  timeoutInMinutes: 30
+  pool:
+    vmImage: ubuntu-latest           # self-hosted alternative:  pool: { name: Bosch-Linux-VMSS }
+  strategy:
+    matrix:
+      BASIC:
+        VARIANT: BASIC
+      PREMIUM:
+        VARIANT: PREMIUM
+    maxParallel: 2                   # both variants at the same time (needs 2 parallel jobs)
+  steps:
+  - checkout: self
+    fetchDepth: 1                    # shallow clone - no full history needed for a build
+    clean: false                     # self-hosted: keep previous outputs -> incremental build
+  - script: sudo apt-get update -qq && sudo apt-get install -y -qq ccache
+    displayName: Install ccache (preinstalled on a self-hosted/toolchain image)
+  - task: Cache@2
+    displayName: Restore compiler cache
+    inputs:
+      key: 'ccache | "$(Agent.OS)" | "$(VARIANT)" | Makefile | include/**/*.h'
+      restoreKeys: |
+        ccache | "$(Agent.OS)" | "$(VARIANT)"
+        ccache | "$(Agent.OS)"
+      path: $(CCACHE_DIR)
+  - script: |
+      ccache --zero-stats
+      make VARIANT=$(VARIANT) CC="ccache gcc"
+      make test VARIANT=$(VARIANT) CC="ccache gcc"
+      ccache --show-stats
+    displayName: Build + test with ccache ($(VARIANT))
+  - task: PublishTestResults@2
+    condition: succeededOrFailed()
+    inputs:
+      testResultsFormat: JUnit
+      testResultsFiles: build/$(VARIANT)/test-results.xml
+      testRunTitle: PR unit tests $(VARIANT)
